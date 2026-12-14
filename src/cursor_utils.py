@@ -16,6 +16,9 @@ from pathlib import Path
 
 logger = logging.getLogger()
 
+SVG_NOMINAL_SIZE = 256
+ANIMATED_FRAME_FIELDS = 3
+
 DEFAULT_THEMES = [
     'Bibata-Modern-Classic',
     'Bibata-Modern-Ice',
@@ -106,7 +109,7 @@ class Utils:
         cls.run(cmd, wait=True)
 
     @classmethod
-    def svg_recolor(cls, color_maps: list[dict], src: Path, dst: Path):
+    def svg_recolor(cls, color_maps: list[dict[str, str]], src: Path, dst: Path):
         svg_data = src.read_text()
         for cmap in color_maps:
             svg_data = svg_data.replace(cmap['match'], cmap['replace'])
@@ -130,7 +133,7 @@ class Utils:
                     link.unlink()
 
                 logger.debug(f'-> {link.name} ..')
-                link.symlink_to(item.relative_to(dst, walk_up=True))
+                link.symlink_to(item.absolute().relative_to(dst.absolute(), walk_up=True))
 
 
 @dataclass
@@ -157,7 +160,7 @@ class HyprManifest:
         return '\n'.join(lines)
 
     def write(self, cdir: str = ''):
-        dirPath = cdir if cdir else self.name
+        dirPath = cdir or self.name
         Path(f'{dirPath}/{self.directory}').mkdir(parents=True, exist_ok=True)
         Path(f'{dirPath}/manifest.hl').write_text(self.dumps())
 
@@ -177,7 +180,7 @@ class XManifest:
         return '\n'.join(lines)
 
     def write(self, cdir: str = ''):
-        dirPath = cdir if cdir else self.name
+        dirPath = cdir or self.name
         Path(f'{dirPath}/{self.directory}').mkdir(parents=True, exist_ok=True)
         Path(f'{dirPath}/index.theme').write_text(self.dumps())
 
@@ -189,7 +192,7 @@ class CursorMeta:
     hotX: float = 0.0  # [0.0, 1.0]
     hotY: float = 0.0  # [0.0, 1.0]
     overrides: list[str] = field(default_factory=list)
-    sizes: list[tuple] = field(default_factory=list)
+    sizes: list[tuple[int, str] | tuple[int, str, int]] = field(default_factory=list)
     renders: list[tuple[Path, str, int]] = field(default_factory=list)
 
     def dumps(self):
@@ -214,7 +217,8 @@ class CursorMeta:
     def dumpsX(self):
         lines = []
         for item in self.sizes:
-            size, dst, delay = (item + (0,))[:3]
+            size, dst = item[:2]
+            delay = item[2] if len(item) == ANIMATED_FRAME_FIELDS else 0
 
             hotX = int(size * self.hotX)
             hotY = int(size * self.hotY)
@@ -226,17 +230,35 @@ class CursorMeta:
 
         return '\n'.join(lines)
 
+    def dumps_svg(self):
+        frames = []
+        for item in self.sizes:
+            _, filename = item[:2]
+            delay = item[2] if len(item) == ANIMATED_FRAME_FIELDS else 0
+            frames.append(
+                {
+                    'filename': filename,
+                    'nominal_size': SVG_NOMINAL_SIZE,
+                    'hotspot_x': self.hotX * SVG_NOMINAL_SIZE,
+                    'hotspot_y': self.hotY * SVG_NOMINAL_SIZE,
+                    'delay': delay,
+                }
+            )
+        return json.dumps(frames, indent=2) + '\n'
+
     def write(self, cdir: str = '', fmt: str = 'hypr'):
-        dirPath = cdir if cdir else self.name
+        dirPath = cdir or self.name
         Path(dirPath).mkdir(exist_ok=True)
 
         if fmt == 'hypr':
             Path(f'{dirPath}/meta.hl').write_text(self.dumps())
         elif fmt == 'x11':
             Path(f'{dirPath}/meta.x11').write_text(self.dumpsX())
+        elif fmt == 'svg':
+            Path(f'{dirPath}/metadata.json').write_text(self.dumps_svg())
 
     def render(self, render: CursorRender, cdir: str = ''):
-        dirPath = cdir if cdir else self.name
+        dirPath = cdir or self.name
         for src, basename, size in self.renders:
             dst = Path(f'{dirPath}/{basename}')
 
@@ -251,7 +273,7 @@ class CursorMeta:
                 logger.warning(f'cursor `{self.name}`: undefined render suffix: {dst}')
 
     def post_process(self, cdir: str = '', fmt: str = 'hypr'):
-        dirPath = cdir if cdir else self.name
+        dirPath = cdir or self.name
         if fmt == 'hypr':
             Utils.zip_dir(Path(dirPath), Path(dirPath + '.hlc'))
         elif fmt == 'x11':
@@ -262,14 +284,17 @@ class CursorMeta:
             )
 
     def post_setup(self, cdir: str = '', fmt: str = 'hypr', link: str = 'none'):
-        dirPath = cdir if cdir else self.name
-        Utils.run(['rm', '-rf', dirPath], wait=True)
-        if fmt == 'x11':
-            path = Path(f'{dirPath}.xcur').rename(dirPath)
-            self.post_x11_symlink(str(path.parent), link)
+        dirPath = cdir or self.name
+        if fmt == 'svg':
+            self.post_symlink(str(Path(dirPath).parent), 'all')
+        else:
+            Utils.run(['rm', '-rf', dirPath], wait=True)
+            if fmt == 'x11':
+                path = Path(f'{dirPath}.xcur').rename(dirPath)
+                self.post_symlink(str(path.parent), link)
 
-    def post_x11_symlink(self, cdir: str, link: str):
-        dirPath = cdir if cdir else '.'
+    def post_symlink(self, cdir: str, link: str):
+        dirPath = cdir or '.'
         for name in self.overrides:
             if link == 'all' or name in XCURSOR_LINK_MAP[link]:
                 Path(f'{dirPath}/{name}').symlink_to(self.name)
@@ -286,12 +311,13 @@ class CursorMeta:
             for path in Utils.traverse_dir(Path(refDir))
             if re.fullmatch(f'{self.name}([_-][0-9]+)?', path.stem)
         ]
+        renderRef.sort(key=lambda path: int(path.stem[len(self.name) :].lstrip('_-') or 0))
 
         if len(renderRef) == 0:
             logger.warning(f'cursor `{self.name}`: no renderRef')
 
         if suffix == 'svg':
-            sizes = [0]  # for hyprcursor with svg, size is ignored
+            sizes = [0]  # Vector formats retain the original SVG coordinate system.
 
         for size in sizes:
             basename = f'{self.name}_{size}' if size > 0 else self.name
@@ -310,10 +336,10 @@ class CursorMeta:
 
 
 class CursorBuilder:
-    res_symlink: dict[str, list]  # resource symlink map
-    theme: dict[str, dict]  # cursor theme, color map
-    config: dict[str, dict]  # left cursor
-    config_right: dict[str, dict]  # right cursor
+    res_symlink: dict[str, list[str]]  # resource symlink map
+    theme: dict[str, dict[str, Any]]  # cursor theme, color map
+    config: dict[str, Any]  # left cursor, parsed TOML sections
+    config_right: dict[str, Any]  # right cursor, parsed TOML sections
 
     doSetup: bool = True
     renderList: list[str] = DEFAULT_THEMES
@@ -326,10 +352,11 @@ class CursorBuilder:
     def parse_args(self, argv: list[str]) -> argparse.Namespace:
         parser = argparse.ArgumentParser(
             prog='cursor_utils',
-            description='utils to create hypr/X cursor for bibata cursor themes',
+            description='utils to create scalable SVG/hypr/X cursor themes for bibata',
         )
 
         parser.add_argument('--no-setup', help='skip post setup', action='store_true')
+        parser.add_argument('--svg', help='build scalable SVG cursors', action='store_true')
         parser.add_argument('--hypr', help='build hypr cursor theme', action='store_true')
         parser.add_argument('--x11', help='build x11 cursor theme', action='store_true')
 
@@ -365,7 +392,9 @@ class CursorBuilder:
         with Path('./config/render.json').open('rb') as f:
             self.theme = json.load(f)
 
-    def get_cursor_config(self, *, right: bool = False) -> tuple[dict, dict]:
+    def get_cursor_config(
+        self, *, right: bool = False
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         config = self.config_right if right else self.config
         return (config['cursors'], config['cursor_defaults'])
 
@@ -391,7 +420,7 @@ class CursorBuilder:
         if 'x11_name' in fallback:
             logger.warning('fallback has x11_name: {}'.format(fallback.pop('x11_name')))
 
-        def getValue(params: dict, key: str, default: Any):
+        def getValue(params: dict[str, Any], key: str, default: Any):
             return params[key] if key in params else fallback.get(key, default)
 
         for name, params in cursor_configs.items():
@@ -401,8 +430,8 @@ class CursorBuilder:
                 logger.debug(f'skip cursor `{name}`: no x11_name')
                 continue
 
-            hotX = getValue(params, 'x_hotspot', 0) / 256
-            hotY = getValue(params, 'y_hotspot', 0) / 256
+            hotX = getValue(params, 'x_hotspot', 0) / SVG_NOMINAL_SIZE
+            hotY = getValue(params, 'y_hotspot', 0) / SVG_NOMINAL_SIZE
 
             x11_symlinks = getValue(params, 'x11_symlinks', [])
             x11_sizes = getValue(params, 'x11_sizes', [])
@@ -410,7 +439,7 @@ class CursorBuilder:
 
             cursor = CursorMeta(name=x11_name, hotX=hotX, hotY=hotY, overrides=x11_symlinks)
             cursor.scan_size_and_render(
-                render.dir, x11_sizes, x11_delay, 'svg' if fmt == 'hypr' else 'png'
+                render.dir, x11_sizes, x11_delay, 'png' if fmt == 'x11' else 'svg'
             )
             yield cursor
 
@@ -421,6 +450,8 @@ class CursorBuilder:
 
         cThemeDir = f'{self.outDir}/{render.name}'
         manifest = Manifest(name=render.name, description=render.desc)
+        if fmt == 'svg':
+            manifest.directory = 'cursors_scalable'
         manifest.write(cThemeDir)
 
         for cursor in self.get_cursors(render, fmt):
@@ -437,12 +468,8 @@ class CursorBuilder:
         for render in self.get_renders():
             self.gen_cursor(render, fmt)
 
-    def run(self, argv: list[str]):
-        try:
-            args = self.parse_args(argv)
-        except Exception as e:
-            print(f'** failed to parse args: {e}')
-            return
+    def run(self, argv: list[str]) -> int:
+        args = self.parse_args(argv)
 
         Utils.config_logging(args.log_level.upper())
 
@@ -452,21 +479,27 @@ class CursorBuilder:
 
         if Path(self.outDir).exists():
             logger.error(f'output dir `{self.outDir}` already exist, abort')
-            return
+            return 2
 
         if args.theme:
+            if args.theme not in self.theme:
+                logger.error(f'unknown theme `{args.theme}`')
+                return 2
             self.renderList = [args.theme]
 
-        if not args.hypr and not args.x11:
-            logger.error('requre at least one of `hypr` or `x11`')
-            return
+        if not args.svg and not args.hypr and not args.x11:
+            logger.error('require at least one of `svg`, `hypr` or `x11`')
+            return 2
 
+        if args.svg:
+            self.build('svg')
         if args.hypr:
             self.build('hypr')
         if args.x11:
             self.build('x11')
+        return 0
 
 
 if __name__ == '__main__':
     builder = CursorBuilder()
-    builder.run(sys.argv[1:] or ['-h'])
+    sys.exit(builder.run(sys.argv[1:] or ['-h']))

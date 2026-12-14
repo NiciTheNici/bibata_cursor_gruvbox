@@ -7,7 +7,7 @@ defaults:
     shell: bash
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -17,34 +17,31 @@ jobs:
       image: archlinux
 
     steps:
-      - name: Checkout repository actions
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
         with:
-          sparse-checkout: .github/actions
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: 3.12
-
-      - name: Install dependences
+      - name: Install dependencies
         run: |
-          pacman --noconfirm --noprogressbar -Syyu
-          pacman --noconfirm --noprogressbar -Sy \
+          pacman --noconfirm --noprogressbar -Syu --needed \
             xorg-xcursorgen librsvg \
-            ruff python-pipx
-
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-
-      - name: Python dependences
-        run: |
-          pipx install uv pytest
-          uv sync
+            ruff uv
 
       - name: Check with linter and formatter
         run: |
           ruff check
           ruff format --check
+
+      - name: Test cursor generation
+        run: uv run python -m unittest discover -s tests -v
+
+      - name: Build scalable SVG cursors
+        run: |
+          uv run ./src/cursor_utils.py --svg --log-level debug --out-dir out.svg
+          cd out.svg && for x in Bibata-*; do \
+              tar -acf ../"${x}.svg.tar.zst" "$x"; \
+          done
 
       - name: Build hyprcursor
         run: |
@@ -60,10 +57,34 @@ jobs:
               tar -acf ../"${x}.x11.tar.zst" "$x"; \
           done
 
-      - name: Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload release archives
         if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v7.0.2
         with:
+          name: cursor-themes
+          if-no-files-found: error
+          path: |
+            *.svg.tar.zst
+            *.hypr.tar.zst
+            *.x11.tar.zst
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: cursor-themes
+
+      - name: Release
+        uses: softprops/action-gh-release@v3.0.3
+        with:
+          fail_on_unmatched_files: true
           files: |
+            *.svg.tar.zst
             *.hypr.tar.zst
             *.x11.tar.zst
